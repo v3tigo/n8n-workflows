@@ -1,0 +1,218 @@
+{
+  "name": "07 - GitHub PR to Slack",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "github-pr-webhook",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "gh-webhook-1",
+      "name": "GitHub Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "webhookId": "github-pr-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst SECRET = 'REPLACE_WITH_GITHUB_WEBHOOK_SECRET';\nconst headers = $input.first().json.headers || {};\nconst raw = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst expected = Buffer.from('sha256=' + crypto.createHmac('sha256', SECRET).update(raw).digest('hex'));\nconst got = Buffer.from(headers['x-hub-signature-256'] || '');\nif (got.length !== expected.length || !crypto.timingSafeEqual(got, expected)) throw new Error('Bad GitHub signature');\nconst body = JSON.parse(raw.toString('utf8'));\nconst event = headers['x-github-event'] || body.event_type || 'pull_request';\nconst action = body.action || '';\nconst repo = body.repository?.full_name || '';\nconst senderType = body.sender?.type || 'User';\nconst isDraft = body.pull_request?.draft === true;\n\n// Configure allowed repos (empty array = allow all)\nconst allowlist = [];\nif (allowlist.length > 0 && !allowlist.includes(repo)) {\n  return [];\n}\nif ((senderType === 'Bot' && event !== 'check_run') || isDraft) {\n  return [];\n}\n\nlet route = 'ignore';\nif (event === 'pull_request') {\n  if (action === 'opened' || action === 'reopened') route = 'pr_opened';\n  else if (action === 'review_requested') route = 'review_requested';\n  else if (action === 'closed' && body.pull_request?.merged) route = 'pr_merged';\n  else if (action === 'closed' && !body.pull_request?.merged) route = 'pr_closed';\n} else if (event === 'check_run' && action === 'completed' && body.check_run?.conclusion === 'failure') {\n  route = 'ci_failure';\n}\n\nif (route === 'ignore') return [];\n\n// Dedupe CI failures on repo + pr_number + check_run.id\nif (route === 'ci_failure') {\n  const staticData = $getWorkflowStaticData('global');\n  staticData.seenChecks = staticData.seenChecks || {};\n  const prNum = body.check_run?.pull_requests?.[0]?.number || 'unknown';\n  const key = `${repo}#${prNum}#${body.check_run.id}`;\n  if (staticData.seenChecks[key]) return [];\n  staticData.seenChecks[key] = Date.now();\n  for (const k in staticData.seenChecks) if (Date.now() - staticData.seenChecks[k] > 7*864e5) delete staticData.seenChecks[k];\n}\n\nreturn [{ json: { route, event, action, repo, body } }];"
+      },
+      "id": "gh-filter-1",
+      "name": "Filter & Classify Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "ci_failure",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "ci_failure"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "review_requested",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "review_requested"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "gh-switch-1",
+      "name": "Route by Event",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "channel": "#ci-alerts",
+        "messageType": "block",
+        "blocksUi": "={{ JSON.stringify({ blocks: [ { type: 'section', text: { type: 'mrkdwn', text: `:x: *[CI FAILURE]* ${$json.body.check_run.name}\\n*Repo:* ${$json.repo}\\n*Conclusion:* ${$json.body.check_run.conclusion}` } }, { type: 'actions', elements: [ { type: 'button', text: { type: 'plain_text', text: 'View checks' }, url: $json.body.check_run.html_url } ] } ] }) }}",
+        "otherOptions": {}
+      },
+      "id": "gh-slack-ci",
+      "name": "Slack #ci-alerts",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        920,
+        140
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_WITH_SLACK_CREDENTIAL_ID",
+          "name": "Slack Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "channel": "#pr-reviews",
+        "messageType": "block",
+        "blocksUi": "={{ JSON.stringify({ blocks: [ { type: 'section', text: { type: 'mrkdwn', text: `:eyes: *[REVIEW REQUESTED]* #${$json.body.pull_request.number} ${$json.body.pull_request.title}\\n*Repo:* ${$json.repo}\\n*Author:* @${$json.body.pull_request.user.login}\\n*Reviewer:* @${$json.body.requested_reviewer?.login || 'team'}\\n*Branch:* ${$json.body.pull_request.head.ref} → ${$json.body.pull_request.base.ref}` } }, { type: 'actions', elements: [ { type: 'button', text: { type: 'plain_text', text: 'Open PR' }, url: $json.body.pull_request.html_url } ] } ] }) }}",
+        "otherOptions": {}
+      },
+      "id": "gh-slack-review",
+      "name": "Slack Review Requested",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        920,
+        300
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_WITH_SLACK_CREDENTIAL_ID",
+          "name": "Slack Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "channel": "#pr-reviews",
+        "messageType": "block",
+        "blocksUi": "={{ JSON.stringify({ blocks: [ { type: 'section', text: { type: 'mrkdwn', text: `${$json.route === 'pr_merged' ? ':white_check_mark: *[PR MERGED]*' : $json.route === 'pr_closed' ? ':no_entry_sign: *[PR CLOSED]*' : ':rocket: *[PR OPENED]*'} #${$json.body.pull_request.number} ${$json.body.pull_request.title}\\n*Repo:* ${$json.repo}\\n*Author:* @${$json.body.pull_request.user.login}\\n*Branch:* ${$json.body.pull_request.head.ref} → ${$json.body.pull_request.base.ref}` } }, { type: 'actions', elements: [ { type: 'button', text: { type: 'plain_text', text: 'Open PR' }, url: $json.body.pull_request.html_url }, { type: 'button', text: { type: 'plain_text', text: 'View checks' }, url: $json.body.pull_request.html_url + '/checks' } ] } ] }) }}",
+        "otherOptions": {}
+      },
+      "id": "gh-slack-pr",
+      "name": "Slack #pr-reviews",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        920,
+        460
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_WITH_SLACK_CREDENTIAL_ID",
+          "name": "Slack Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "GitHub Webhook": {
+      "main": [
+        [
+          {
+            "node": "Filter & Classify Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter & Classify Event": {
+      "main": [
+        [
+          {
+            "node": "Route by Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Event": {
+      "main": [
+        [
+          {
+            "node": "Slack #ci-alerts",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Slack Review Requested",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Slack #pr-reviews",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "REPLACE_WITH_ERROR_WORKFLOW_ID"
+  }
+}

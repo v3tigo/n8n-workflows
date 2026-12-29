@@ -1,0 +1,347 @@
+{
+  "name": "09 - Support Ticket Triage",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "support/intake",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "sup-webhook-1",
+      "name": "Webhook /support/intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "support-intake",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_HEADER_AUTH_CREDENTIAL_ID",
+          "name": "Support Intake Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body || $input.first().json;\nconst { customerEmail, customerName, subject, message, channel, ticketId } = body;\nif (!customerEmail || !subject || !message) {\n  return [{ json: { valid: false, error: 'Missing required fields: customerEmail, subject, message', raw: body } }];\n}\n\nconst redact = (text) => String(text)\n  .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/g, '[EMAIL]')\n  .replace(/\\b(?:\\+?\\d{1,3}[-.\\s]?)?\\(?\\d{3}\\)?[-.\\s]?\\d{3}[-.\\s]?\\d{4}\\b/g, '[PHONE]')\n  .replace(/\\b(?:\\d[ -]*?){13,19}\\b/g, '[CARD]')\n  .replace(/\\b(sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{20,})\\b/g, '[TOKEN]');\n\nreturn [{\n  json: {\n    valid: true,\n    ticket_id: ticketId || `TKT-${Date.now()}`,\n    received_at: new Date().toISOString(),\n    channel: channel || 'webhook',\n    customer_email: customerEmail,\n    customer_name: customerName || 'Customer',\n    subject,\n    message,\n    redacted_subject: redact(subject),\n    redacted_message: redact(message)\n  }\n}];"
+      },
+      "id": "sup-validate-1",
+      "name": "Validate & Redact PII",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        420,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "sup-if-valid",
+      "name": "Is Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        640,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: $json.error }) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "sup-resp-400",
+      "name": "Respond 400",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        860,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o-mini",
+          "mode": "list"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "You are a support triage classifier. Return ONLY valid JSON with keys: category (billing|technical|account|shipping|other), urgency (low|medium|high|critical), confidence (0-1 number), summary (1-2 sentences), suggested_reply (polite draft), needs_human (boolean). Never promise refunds or legal outcomes.",
+              "role": "system"
+            },
+            {
+              "content": "=Subject: {{ $json.redacted_subject }}\nMessage: {{ $json.redacted_message }}"
+            }
+          ]
+        },
+        "jsonOutput": true,
+        "options": {}
+      },
+      "id": "sup-openai-1",
+      "name": "OpenAI Classify",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        860,
+        220
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "REPLACE_WITH_OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ticket = $('Validate & Redact PII').first().json;\nconst aiRaw = $input.first().json.message?.content || $input.first().json;\nconst ai = typeof aiRaw === 'string' ? JSON.parse(aiRaw) : aiRaw;\n\nconst slaHours = { critical: 1, high: 4, medium: 24, low: 72 };\nconst hours = slaHours[ai.urgency] || 24;\nconst slaDue = new Date(Date.now() + hours * 3600 * 1000).toISOString();\n\nconst highRiskCategory = ['billing'].includes(ai.category);\nconst needsHuman = Boolean(ai.needs_human || (ai.confidence < 0.70) || ai.urgency === 'critical' || highRiskCategory);\n\nreturn [{\n  json: {\n    ...ticket,\n    category: ai.category || 'other',\n    urgency: ai.urgency || 'medium',\n    confidence: ai.confidence ?? 0.5,\n    summary: ai.summary || '',\n    suggested_reply: ai.suggested_reply || '',\n    sla_due_at: slaDue,\n    status: 'open',\n    assigned_to: needsHuman ? 'human-queue' : 'auto-triage',\n    duplicate_of: '',\n    needs_human: needsHuman,\n    slack_ts: ''\n  }\n}];"
+      },
+      "id": "sup-rules-1",
+      "name": "Apply SLA & Guardrails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_AUTOMATION_OPS_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Tickets",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData"
+        },
+        "options": {}
+      },
+      "id": "sup-sheets-1",
+      "name": "Append to Tickets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1320,
+        220
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.needs_human }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "sup-if-human",
+      "name": "Needs Human?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "channel": "#support-escalations",
+        "text": "=:warning: *Support Escalation* ({{ $json.urgency.toUpperCase() }})\n*Ticket:* {{ $json.ticket_id }}\n*Category:* {{ $json.category }} (conf: {{ $json.confidence }})\n*Summary:* {{ $json.summary }}\n*SLA Due:* {{ $json.sla_due_at }}",
+        "otherOptions": {}
+      },
+      "id": "sup-slack-1",
+      "name": "Slack #support-escalations",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        120
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "REPLACE_WITH_SLACK_CREDENTIAL_ID",
+          "name": "Slack Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ticket_id: $('Apply SLA & Guardrails').first().json.ticket_id, category: $('Apply SLA & Guardrails').first().json.category, urgency: $('Apply SLA & Guardrails').first().json.urgency, sla_due_at: $('Apply SLA & Guardrails').first().json.sla_due_at, needs_human: $('Apply SLA & Guardrails').first().json.needs_human, suggested_reply: $('Apply SLA & Guardrails').first().json.suggested_reply }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "sup-resp-200",
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        320
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook /support/intake": {
+      "main": [
+        [
+          {
+            "node": "Validate & Redact PII",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Redact PII": {
+      "main": [
+        [
+          {
+            "node": "Is Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Valid?": {
+      "main": [
+        [
+          {
+            "node": "OpenAI Classify",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 400",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Classify": {
+      "main": [
+        [
+          {
+            "node": "Apply SLA & Guardrails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply SLA & Guardrails": {
+      "main": [
+        [
+          {
+            "node": "Append to Tickets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append to Tickets": {
+      "main": [
+        [
+          {
+            "node": "Needs Human?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Human?": {
+      "main": [
+        [
+          {
+            "node": "Slack #support-escalations",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack #support-escalations": {
+      "main": [
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "REPLACE_WITH_ERROR_WORKFLOW_ID"
+  }
+}
