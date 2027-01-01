@@ -1,0 +1,116 @@
+{
+  "name": "Meeting follow-up actions",
+  "nodes": [
+    {
+      "parameters": {
+        "path": "webhook",
+        "httpMethod": "POST",
+        "responseMode": "onReceived"
+      },
+      "id": "node-0",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const lines=($input.first().json.transcript||'').split('\\n'); const actions=lines.filter(l=>/action:|todo:/i.test(l)); return [{json:{actions, attendees:$input.first().json.attendees||[]}}];"
+      },
+      "id": "node-1",
+      "name": "Extract action items",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        260,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://your-task-tool.example.com/api/tasks",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node-2",
+      "name": "Create tasks",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://your-email-provider.example.com/api/send",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node-3",
+      "name": "Send summary draft",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        780,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract action items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract action items": {
+      "main": [
+        [
+          {
+            "node": "Create tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create tasks": {
+      "main": [
+        [
+          {
+            "node": "Send summary draft",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

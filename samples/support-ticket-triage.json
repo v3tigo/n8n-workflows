@@ -1,0 +1,5 @@
+{
+  "subject": "Payment failed at checkout",
+  "email": "customer@example.com",
+  "body": "Card declined twice"
+}

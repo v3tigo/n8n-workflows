@@ -1,0 +1,10 @@
+{
+  "workflow": {
+    "name": "Lead intake to CRM"
+  },
+  "execution": {
+    "error": {
+      "message": "CRM returned 500"
+    }
+  }
+}

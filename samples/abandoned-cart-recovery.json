@@ -1,0 +1,10 @@
+{
+  "email": "shopper@example.com",
+  "checkout_url": "https://store.example.com/checkout/abc",
+  "items": [
+    {
+      "sku": "SAMPLE-1",
+      "qty": 1
+    }
+  ]
+}
